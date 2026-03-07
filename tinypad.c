@@ -1,9 +1,10 @@
 /*
- * tinypad.c — A minimal text editor for Windows
- * Smaller and faster than Notepad. No fluff.
+ * tinypad_fixed.c — minimal Notepad replacement (Windows)
+ * - UTF-8 load/save (fallback to ANSI on decode failure)
+ * - No prompts, no tabs, no status bar
  *
  * Build:
- *   gcc -O2 -s -o tinypad.exe tinypad.c -mwindows -lcomdlg32 -lshell32 -fno-ident
+ *   gcc -O2 -s -o tinypad.exe tinypad_fixed.c -mwindows -lcomdlg32 -lshell32 -fno-ident
  */
 
 #define UNICODE
@@ -13,245 +14,228 @@
 #include <commdlg.h>
 #include <shellapi.h>
 
-/* ── IDs ─────────────────────────────────────── */
-#define ID_EDIT   1
-#define ID_NEW    101
-#define ID_OPEN   102
-#define ID_SAVE   103
-#define ID_EXIT   105
-#define ID_UNDO   201
-#define ID_CUT    202
-#define ID_COPY   203
-#define ID_PASTE  204
-#define ID_SELALL 205
+enum { ID_EDIT=1, ID_NEW=101, ID_OPEN, ID_SAVE, ID_EXIT, ID_UNDO=201, ID_CUT, ID_COPY, ID_PASTE, ID_SELALL };
 
-/* ── Globals ─────────────────────────────────── */
-static HWND  g_hEdit  = NULL;
-static HWND  g_hWnd   = NULL;
-static TCHAR g_szFile[MAX_PATH] = TEXT("");
-static HFONT g_hFont  = NULL;
+static HWND  gEdit, gWnd;
+static WCHAR gFile[MAX_PATH];
+static HFONT gFont;
 
-static const TCHAR APP_NAME[] = TEXT("TinyPad");
-static const TCHAR FILTER[]   = TEXT("Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0");
+static const WCHAR APP[]   = L"TinyPad";
+static const WCHAR FILTER[]= L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
 
-/* ── Helpers ─────────────────────────────────── */
-static void SetTitle(void) {
-    TCHAR buf[MAX_PATH + 16];
-    const TCHAR *name = g_szFile[0] ? g_szFile : TEXT("Untitled");
-    const TCHAR *p = name;
-    for (const TCHAR *q = name; *q; q++)
-        if (*q == TEXT('\\') || *q == TEXT('/')) p = q + 1;
-    wsprintf(buf, TEXT("%s — TinyPad"), p);
-    SetWindowText(g_hWnd, buf);
+static void SetTitle(void){
+    const WCHAR *name = gFile[0] ? gFile : L"Untitled";
+    const WCHAR *p = name;
+    for (const WCHAR *q=name; *q; ++q) if (*q==L'\\' || *q==L'/') p=q+1;
+    WCHAR buf[MAX_PATH+16];
+    wsprintfW(buf, L"%s — TinyPad", p);
+    SetWindowTextW(gWnd, buf);
 }
 
-static void DoNew(void) {
-    SetWindowText(g_hEdit, TEXT(""));
-    g_szFile[0] = TEXT('\0');
-    SetTitle();
-}
+static void DoNew(void){ SetWindowTextW(gEdit, L""); gFile[0]=0; SetTitle(); }
 
-static void LoadFile(const TCHAR *path) {
-    HANDLE hFile = CreateFile(path, GENERIC_READ, FILE_SHARE_READ,
-                              NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        MessageBox(g_hWnd, TEXT("Cannot open file."), APP_NAME, MB_ICONERROR);
-        return;
+static int Utf8ToWideFallback(const char* in, int inBytes, WCHAR** outW){
+    // Strip UTF-8 BOM if present
+    if (inBytes >= 3 && (unsigned char)in[0]==0xEF && (unsigned char)in[1]==0xBB && (unsigned char)in[2]==0xBF){
+        in += 3; inBytes -= 3;
     }
-    DWORD size = GetFileSize(hFile, NULL);
-    char *buf = (char *)GlobalAlloc(GMEM_FIXED, size + 1);
-    if (!buf) { CloseHandle(hFile); return; }
-    DWORD read;
-    ReadFile(hFile, buf, size, &read, NULL);
-    CloseHandle(hFile);
-    buf[read] = 0;
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, -1, NULL, 0);
-    WCHAR *wbuf = (WCHAR *)GlobalAlloc(GMEM_FIXED, wlen * sizeof(WCHAR));
-    MultiByteToWideChar(CP_UTF8, 0, buf, -1, wbuf, wlen);
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, in, inBytes, NULL, 0);
+    UINT cp = CP_UTF8;
+    if (wlen == 0) {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(cp, 0, in, inBytes, NULL, 0);
+        if (wlen == 0) return 0;
+    }
+    *outW = (WCHAR*)GlobalAlloc(GMEM_FIXED, (wlen+1) * sizeof(WCHAR));
+    if (!*outW) return 0;
+    MultiByteToWideChar(cp, 0, in, inBytes, *outW, wlen);
+    (*outW)[wlen] = 0;
+    return 1;
+}
+
+static void LoadFile(const WCHAR* path){
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE){ MessageBoxW(gWnd, L"Cannot open file.", APP, MB_ICONERROR); return; }
+
+    DWORD hi=0; DWORD lo = GetFileSize(h, &hi);
+    if (lo == INVALID_FILE_SIZE && GetLastError()!=NO_ERROR){ CloseHandle(h); MessageBoxW(gWnd, L"Cannot read file.", APP, MB_ICONERROR); return; }
+    if (hi){ CloseHandle(h); MessageBoxW(gWnd, L"File too large.", APP, MB_ICONERROR); return; }
+
+    DWORD size = lo;
+    char* buf = (char*)GlobalAlloc(GMEM_FIXED, size ? (size+1) : 1);
+    if (!buf){ CloseHandle(h); return; }
+
+    DWORD rd=0;
+    if (size && !ReadFile(h, buf, size, &rd, NULL)){ GlobalFree(buf); CloseHandle(h); MessageBoxW(gWnd, L"Cannot read file.", APP, MB_ICONERROR); return; }
+    CloseHandle(h);
+    buf[rd] = 0;
+
+    WCHAR* w = NULL;
+    if (!Utf8ToWideFallback(buf, (int)rd, &w)){ GlobalFree(buf); MessageBoxW(gWnd, L"Cannot decode file.", APP, MB_ICONERROR); return; }
     GlobalFree(buf);
-    SetWindowTextW(g_hEdit, wbuf);
-    GlobalFree(wbuf);
 
-    lstrcpy(g_szFile, path);
+    SetWindowTextW(gEdit, w);
+    GlobalFree(w);
+
+    lstrcpynW(gFile, path, MAX_PATH);
     SetTitle();
 }
 
-static void SaveFile(void) {
-    if (!g_szFile[0]) {
-        /* No file yet — prompt */
-        OPENFILENAME ofn = {0};
-        TCHAR path[MAX_PATH] = TEXT("");
+static void SaveFile(void){
+    if (!gFile[0]){
+        OPENFILENAMEW ofn; ZeroMemory(&ofn, sizeof(ofn));
+        WCHAR path[MAX_PATH]=L"";
         ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner   = g_hWnd;
+        ofn.hwndOwner   = gWnd;
         ofn.lpstrFilter = FILTER;
         ofn.lpstrFile   = path;
         ofn.nMaxFile    = MAX_PATH;
         ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY;
-        ofn.lpstrDefExt = TEXT("txt");
-        if (!GetSaveFileName(&ofn)) return;
-        lstrcpy(g_szFile, path);
+        ofn.lpstrDefExt = L"txt";
+        if (!GetSaveFileNameW(&ofn)) return;
+        lstrcpynW(gFile, path, MAX_PATH);
     }
 
-    int wlen = GetWindowTextLength(g_hEdit) + 1;
-    WCHAR *wbuf = (WCHAR *)GlobalAlloc(GMEM_FIXED, wlen * sizeof(WCHAR));
-    GetWindowTextW(g_hEdit, wbuf, wlen);
+    int wlen = GetWindowTextLengthW(gEdit) + 1;
+    WCHAR* wbuf = (WCHAR*)GlobalAlloc(GMEM_FIXED, (SIZE_T)wlen * sizeof(WCHAR));
+    if (!wbuf) return;
+    GetWindowTextW(gEdit, wbuf, wlen);
 
-    int utf8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, NULL, 0, NULL, NULL);
-    char *buf = (char *)GlobalAlloc(GMEM_FIXED, utf8len);
-    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, utf8len, NULL, NULL);
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, NULL, 0, NULL, NULL);
+    char* ubuf = (char*)GlobalAlloc(GMEM_FIXED, (SIZE_T)ulen);
+    if (!ubuf){ GlobalFree(wbuf); return; }
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, ubuf, ulen, NULL, NULL);
     GlobalFree(wbuf);
 
-    HANDLE hFile = CreateFile(g_szFile, GENERIC_WRITE, 0,
-                              NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        GlobalFree(buf);
-        MessageBox(g_hWnd, TEXT("Cannot save file."), APP_NAME, MB_ICONERROR);
-        return;
-    }
-    DWORD written;
-    WriteFile(hFile, buf, utf8len - 1, &written, NULL);
-    CloseHandle(hFile);
-    GlobalFree(buf);
+    HANDLE h = CreateFileW(gFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE){ GlobalFree(ubuf); MessageBoxW(gWnd, L"Cannot save file.", APP, MB_ICONERROR); return; }
+
+    DWORD wr=0;
+    WriteFile(h, ubuf, (DWORD)(ulen-1), &wr, NULL); // omit NUL
+    CloseHandle(h);
+    GlobalFree(ubuf);
     SetTitle();
 }
 
-static void DoOpen(void) {
-    OPENFILENAME ofn = {0};
-    TCHAR path[MAX_PATH] = TEXT("");
+static void DoOpen(void){
+    OPENFILENAMEW ofn; ZeroMemory(&ofn, sizeof(ofn));
+    WCHAR path[MAX_PATH]=L"";
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = g_hWnd;
+    ofn.hwndOwner   = gWnd;
     ofn.lpstrFilter = FILTER;
     ofn.lpstrFile   = path;
     ofn.nMaxFile    = MAX_PATH;
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-    ofn.lpstrDefExt = TEXT("txt");
-    if (GetOpenFileName(&ofn)) LoadFile(path);
+    ofn.lpstrDefExt = L"txt";
+    if (GetOpenFileNameW(&ofn)) LoadFile(path);
 }
 
-/* ── Window Procedure ────────────────────────── */
-static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-
+static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam){
+    switch (msg){
     case WM_CREATE: {
-        g_hWnd = hWnd;
+        gWnd = hWnd;
         RECT rc; GetClientRect(hWnd, &rc);
+        gEdit = CreateWindowExW(0, L"EDIT", NULL,
+            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_NOHIDESEL,
+            0,0, rc.right, rc.bottom, hWnd, (HMENU)ID_EDIT, ((LPCREATESTRUCT)lParam)->hInstance, NULL);
 
-        g_hEdit = CreateWindowEx(0, TEXT("EDIT"), NULL,
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL |
-            ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL,
-            0, 0, rc.right, rc.bottom,
-            hWnd, (HMENU)ID_EDIT,
-            ((LPCREATESTRUCT)lParam)->hInstance, NULL);
+        HDC hdc = GetDC(NULL);
+        int height = -MulDiv(11, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+        ReleaseDC(NULL, hdc);
+        gFont = CreateFontW(height,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Consolas");
+        SendMessageW(gEdit, WM_SETFONT, (WPARAM)gFont, FALSE);
 
-        /* Font: Consolas 11pt */
-        LOGFONT lf = {0};
-        lf.lfHeight  = -MulDiv(11, GetDeviceCaps(GetDC(NULL), LOGPIXELSY), 72);
-        lf.lfCharSet = DEFAULT_CHARSET;
-        lf.lfQuality = CLEARTYPE_QUALITY;
-        lstrcpy(lf.lfFaceName, TEXT("Consolas"));
-        g_hFont = CreateFontIndirect(&lf);
-        SendMessage(g_hEdit, WM_SETFONT, (WPARAM)g_hFont, FALSE);
+        HMENU m = CreateMenu();
+        HMENU f = CreatePopupMenu();
+        AppendMenuW(f, MF_STRING, ID_NEW,  L"New\tCtrl+N");
+        AppendMenuW(f, MF_STRING, ID_OPEN, L"Open...\tCtrl+O");
+        AppendMenuW(f, MF_STRING, ID_SAVE, L"Save\tCtrl+S");
+        AppendMenuW(f, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(f, MF_STRING, ID_EXIT, L"Exit\tEsc");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)f, L"File");
 
-        /* Menu: File + Edit only */
-        HMENU hMenu = CreateMenu();
+        HMENU e = CreatePopupMenu();
+        AppendMenuW(e, MF_STRING, ID_UNDO,   L"Undo\tCtrl+Z");
+        AppendMenuW(e, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(e, MF_STRING, ID_CUT,    L"Cut\tCtrl+X");
+        AppendMenuW(e, MF_STRING, ID_COPY,   L"Copy\tCtrl+C");
+        AppendMenuW(e, MF_STRING, ID_PASTE,  L"Paste\tCtrl+V");
+        AppendMenuW(e, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(e, MF_STRING, ID_SELALL, L"Select All\tCtrl+A");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)e, L"Edit");
+        SetMenu(hWnd, m);
 
-        HMENU hFile = CreatePopupMenu();
-        AppendMenu(hFile, MF_STRING, ID_NEW,  TEXT("New\tCtrl+N"));
-        AppendMenu(hFile, MF_STRING, ID_OPEN, TEXT("Open...\tCtrl+O"));
-        AppendMenu(hFile, MF_STRING, ID_SAVE, TEXT("Save\tCtrl+S"));
-        AppendMenu(hFile, MF_SEPARATOR, 0, NULL);
-        AppendMenu(hFile, MF_STRING, ID_EXIT, TEXT("Exit\tEsc"));
-        AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hFile, TEXT("File"));
-
-        HMENU hEdit = CreatePopupMenu();
-        AppendMenu(hEdit, MF_STRING, ID_UNDO,   TEXT("Undo\tCtrl+Z"));
-        AppendMenu(hEdit, MF_SEPARATOR, 0, NULL);
-        AppendMenu(hEdit, MF_STRING, ID_CUT,    TEXT("Cut\tCtrl+X"));
-        AppendMenu(hEdit, MF_STRING, ID_COPY,   TEXT("Copy\tCtrl+C"));
-        AppendMenu(hEdit, MF_STRING, ID_PASTE,  TEXT("Paste\tCtrl+V"));
-        AppendMenu(hEdit, MF_SEPARATOR, 0, NULL);
-        AppendMenu(hEdit, MF_STRING, ID_SELALL, TEXT("Select All\tCtrl+A"));
-        AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hEdit, TEXT("Edit"));
-
-        SetMenu(hWnd, hMenu);
         SetTitle();
         return 0;
     }
-
     case WM_SIZE:
-        MoveWindow(g_hEdit, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        MoveWindow(gEdit, 0,0, LOWORD(lParam), HIWORD(lParam), TRUE);
         return 0;
-
     case WM_SETFOCUS:
-        SetFocus(g_hEdit);
+        SetFocus(gEdit);
         return 0;
-
     case WM_COMMAND:
-        switch (LOWORD(wParam)) {
+        switch (LOWORD(wParam)){
             case ID_NEW:    DoNew(); break;
             case ID_OPEN:   DoOpen(); break;
             case ID_SAVE:   SaveFile(); break;
             case ID_EXIT:   DestroyWindow(hWnd); break;
-            case ID_UNDO:   SendMessage(g_hEdit, EM_UNDO,   0, 0); break;
-            case ID_CUT:    SendMessage(g_hEdit, WM_CUT,    0, 0); break;
-            case ID_COPY:   SendMessage(g_hEdit, WM_COPY,   0, 0); break;
-            case ID_PASTE:  SendMessage(g_hEdit, WM_PASTE,  0, 0); break;
-            case ID_SELALL: SendMessage(g_hEdit, EM_SETSEL, 0, -1); break;
+            case ID_UNDO:   SendMessageW(gEdit, EM_UNDO, 0, 0); break;
+            case ID_CUT:    SendMessageW(gEdit, WM_CUT, 0, 0); break;
+            case ID_COPY:   SendMessageW(gEdit, WM_COPY, 0, 0); break;
+            case ID_PASTE:  SendMessageW(gEdit, WM_PASTE, 0, 0); break;
+            case ID_SELALL: SendMessageW(gEdit, EM_SETSEL, 0, -1); break;
         }
         return 0;
-
     case WM_DESTROY:
-        if (g_hFont) DeleteObject(g_hFont);
+        if (gFont) DeleteObject(gFont);
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProc(hWnd, msg, wParam, lParam);
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
-/* ── Entry Point ─────────────────────────────── */
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow){
     (void)hPrev; (void)lpCmd;
 
-    WNDCLASSEX wc    = {0};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = WndProc;
-    wc.hInstance     = hInst;
-    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = APP_NAME;
-    wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hIconSm       = LoadIcon(NULL, IDI_APPLICATION);
-    RegisterClassEx(&wc);
+    WNDCLASSEXW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW|CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW+1);
+    wc.lpszClassName = APP;
+    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wc.hIconSm = wc.hIcon;
+    RegisterClassExW(&wc);
 
-    HWND hWnd = CreateWindowEx(0, APP_NAME, APP_NAME,
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
-        NULL, NULL, hInst, NULL);
+    HWND hWnd = CreateWindowExW(0, APP, APP, WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, NULL, NULL, hInst, NULL);
 
-    LPWSTR *argv; int argc;
+    LPWSTR* argv; int argc;
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc > 1) LoadFile(argv[1]);
     LocalFree(argv);
 
-    ACCEL accel[] = {
-        { FCONTROL | FVIRTKEY, 'N', ID_NEW  },
-        { FCONTROL | FVIRTKEY, 'O', ID_OPEN },
-        { FCONTROL | FVIRTKEY, 'S', ID_SAVE },
-        { FVIRTKEY, VK_ESCAPE, ID_EXIT      },
+    ACCEL a[] = {
+        { FCONTROL|FVIRTKEY, 'N', ID_NEW },
+        { FCONTROL|FVIRTKEY, 'O', ID_OPEN },
+        { FCONTROL|FVIRTKEY, 'S', ID_SAVE },
+        { FVIRTKEY, VK_ESCAPE, ID_EXIT },
     };
-    HACCEL hAccel = CreateAcceleratorTable(accel, 4);
+    HACCEL hAccel = CreateAcceleratorTableW(a, 4);
 
     ShowWindow(hWnd, nShow);
     UpdateWindow(hWnd);
-    SetFocus(g_hEdit);
+    SetFocus(gEdit);
 
     MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0)) {
-        if (!TranslateAccelerator(hWnd, hAccel, &msg)) {
+    while (GetMessageW(&msg, NULL, 0, 0)){
+        if (!TranslateAcceleratorW(hWnd, hAccel, &msg)){
             TranslateMessage(&msg);
-            DispatchMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
     DestroyAcceleratorTable(hAccel);
